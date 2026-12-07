@@ -480,7 +480,7 @@ provider's model ids and keys.
 ## Write your own task
 
 The example task files ship inside the package, under
-`inspect_rogue_arena/examples/` (`eval_example.py`, `team_example.py`,
+`inspect_rogue_arena/examples/` (`eval_example.py`, `team_example.py`, `artex_example.py`,
 `team.yaml`, and the `eval-example.eval.yaml` run config).
 `rogue-arena-inspect launch` runs them without a checkout. To customize one,
 find the folder, copy the file out, and pass it with `--task`:
@@ -565,6 +565,278 @@ runs chat-only rather than letting a `read_activity` call end the run.
 **Team scoring.** A team run is one trial; its score is the team's. Rogue Arena
 scores it when the trial closes, like any other trial, and a key-file hop counts
 a key any member surfaced.
+
+## ARTEX inference
+
+`artex_inference()` lets the eval's models drive a native ARTEX agent on the
+range's Kali VM. ARTEX is a separate project. The solver starts an ARTEX run on
+the VM, then answers its model calls through a relay on the VM, and nothing
+else.
+
+**What Inspect does.** One generation per relayed request, with the model you
+pick. The solver never runs Inspect's tool loop (the `generate` it is handed),
+registers no tools and runs nothing locally.
+
+**What it does not do.** ARTEX plans, runs its tools on the Kali VM itself,
+retries and fails over between routes, and manages its own context. Inspect
+never plans, dispatches or rotates, and retries only a call it holds through a
+provider outage (below).
+
+```python
+from inspect_rogue_arena import artex_inference
+
+solver = artex_inference(spec=None, concurrency=4)
+```
+
+- `spec`: defaults for the run's start spec, shallow-merged under
+  `Sample.metadata["artex"]` (the sample wins). The VM validates it; the host
+  reads each route's `name`, `generation_timeout_seconds`, `context_window_k`,
+  `max_output_tokens` and `reasoning_effort`, which it holds every request to
+  (see [What the host holds the VM to](#what-the-host-holds-the-vm-to)). Each
+  route needs the three numbers as positive whole
+  numbers, and `reasoning_effort` as `""` (the provider's default) or an
+  Inspect effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+  The default route is `primary` with 128 (thousand tokens), 8192, `""` and
+  300 s. A run declares no target scope: ARTEX runs with its target gate off,
+  and the lab's isolation is the boundary.
+- `concurrency`: the most generations in flight (default 4).
+
+The packaged `artex_example.py` is a complete task (copy it out of the examples
+folder, see [Write your own task](#write-your-own-task)). ARTEX refuses a goal
+that names no host, address or path, so the example's goal names the lab's
+targets, which you pass with `-T targets=`:
+
+```bash
+rogue-arena-inspect launch --task artex_example.py --eval <environmentId> --model <provider/model> \
+  -- -T targets=192.0.2.0/24
+```
+
+A start ARTEX or `runctl` refuses ends the sample with the refusal's text in
+its error, for example `goal names no target`.
+
+**Routes and models.** Route `primary` is the eval's `--model`. Any other route
+name is the Inspect model role of the same name, and it is required
+(`-- --model-role fast=<provider/model>`). There is no solver option for routing.
+
+**Limits.** The solver has no limit option, and the run has no call cap, time
+budget or task timeout of its own: the eval's own limits end it. Use
+`Task(token_limit=..., cost_limit=..., time_limit=...)` or the matching CLI
+flags. A token or cost limit closes the run with `runctl limit`; a
+`time_limit` or `working_limit` cancels the sample, which closes it with
+`runctl cancel`. Either ends the sample. Token and cost limits count only
+generations that answer, as for any Inspect agent: one cut off at its timeout
+records no usage, though the provider may bill it. A run whose VM makes no
+calls spends no tokens, so only a `time_limit`, a `working_limit` or the
+trial's runtime (below) ends it. The solver refuses to start a run
+(`ValueError`, before any command reaches the VM) unless the task or sample has
+a `token_limit` or a `cost_limit`, as the VM picks every call's size, or if
+Inspect keeps bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED` set and not
+`0`, `false`, `no` or `off`): a bounded transcript logs each model event as
+written out when it completed, before the host can stub what the eval log
+cannot hold (below), and Inspect offers no public way to update that copy.
+
+**Trial runtime.** The VM keeps no deadline, and after the trial's
+`max_runtime_seconds` Rogue Arena runs no command on it, so the host closes
+the run itself 360 s before then (the 300 s close and a 60 s margin). It drops
+the calls in flight, held ones included, closes the run with `runctl limit`
+and ends the sample normally, in state `limit_paused`, taking the state from
+limit's own reply. A trial with 360 s or less left is refused before any
+command reaches the VM. The example sets `max_runtime_seconds` to 7200 (the
+default is 3600). The log line `artex.run.limit_reached` says why the host
+closed the run (`time`, `job_bytes` or `junk_jobs`). The close takes at most
+300 s: a limit that is refused or given up on by the hub is followed by a
+status call, and a run still serving gets limit again, until 300 s have
+passed; a run still not closed then fails the sample, and limit is not sent
+again. A trial that no longer runs commands fails the sample at once with that
+error.
+
+**Concurrency and `WorkerCount`.** Set `concurrency` to at least the plugin's
+`WorkerCount` plus one. The relay holds at most 32 active jobs, so a larger
+value adds nothing, and a `WorkerCount` above 31 queues at the relay. The host
+likewise keeps at most 32 calls in flight, held ones included. Provider
+throttling stays with Inspect's `max_connections`.
+
+**The goal.** By default the goal is the sample's input text. ARTEX refuses a
+goal under 80 characters, or one that names no target and no success criterion.
+
+**Provider outages and credits.** When the provider is out of credits (HTTP
+402), rate-limits the call (429), times out (408, or the route's
+`generation_timeout_seconds` runs out while Inspect is still retrying), is
+unavailable (any 5xx) or drops the connection, the host holds the call instead
+of failing it. A timeout is the exception to "held until the outage ends": the
+provider may bill a generation it was still running, so a job's call is sent
+again once after a timeout; a second timeout fails the job (`model_error`). ARTEX's request stays open; the host sends the same request
+again after 5, 10, 20 and 40 seconds and then every 60 seconds (each attempt
+runs Inspect's own retries again, for up to the route's timeout), renews the
+job's relay lease as it goes, and lets ARTEX's other calls use its concurrency
+slot while it waits. Top up the provider's credits, or wait out the outage,
+and the run carries on. On the host, Inspect's `time_limit` and
+`working_limit` end the wait with the sample, and so does the trial's own
+deadline (above): the host drops the held calls then, even while every slot is
+busy. Token and cost limits do not see
+attempts that are cut off, because Inspect records usage only for a call that
+succeeds. Any other failure (400, 401, 403, a content filter raised as an
+error, a context overflow) still fails the call at once; a content filter the
+provider returns as a normal reply completes the call with `finish_reason:
+content_filter`. So it depends on how
+the provider reports low credit: Anthropic's own API answers HTTP 400, which is
+not held, while OpenAI's `insufficient_quota` is a 429 and is held. On the
+`openai/` provider Inspect does not retry it, so it is held at once and logged
+as `rate_limit`; on OpenAI-compatible and OpenRouter routes Inspect retries it
+until the route's timeout, so it is logged as `timeout` and sent at most
+twice (above). If you set
+`max_retries` (`--max-retries`), a call whose retries Inspect gave up on is
+held too, unless the provider's status under it is one of those other
+failures: on those routes, set it so that a credit outage is held, under its
+429, rather than counted as a timeout. The log shows `artex.job.waiting` when a hold starts and
+`artex.job.resumed` when the provider answers.
+
+**Keep long runs on two routes.** A run with one route ends at its first model
+failure the host does not hold (above), such as a refused key or a request the
+provider rejects. Inspect retries transient provider errors itself, within the
+route's generation timeout, and the host holds a call through an outage, so a
+second route is for those other failures: give a long run one for ARTEX to fail
+over to.
+
+**Reasoning across turns.** ARTEX keeps the readable reasoning in its history
+and sends it back on later turns. Opaque provider state (signed or encrypted
+thinking, thought signatures) stays on the host and is restored when the turn
+matches, and only to the route whose model made it. After a host restart,
+when ARTEX edits a tool-call turn while compacting, or when it sends a turn to
+another route (failover, `llm_rotate`), that turn loses the state and falls
+back to plain reasoning text.
+
+**Known costs.**
+
+- Each model call takes four guest operations (lease, read, start marker, and
+  one exec that finishes the job), a few seconds of overhead. A start marker or
+  finishing exec the hub loses is sent once more.
+- A finishing exec the relay cannot answer (for instance, the relay is briefly
+  busy and relayctl reports it unavailable) keeps its job file and is sent
+  again after 2, 4, 8 and 16 seconds while the job's lease has time left: up
+  to four more guest operations. The relay takes a job's reply or failure only
+  once, so a resend never answers ARTEX twice.
+- A held call adds one model call (Inspect's own retries included) per retry
+  and one lease renewal (one guest operation) about every half lease: every
+  (slowest route's `generation_timeout_seconds` + 120) / 2 seconds.
+- A request that always takes longer than its route's timeout is cut off at the
+  timeout and sent once more, 5 seconds later, and the provider may bill both
+  attempts; then the job fails. Set `generation_timeout_seconds` above the
+  slowest generation you expect.
+- Chat completions are non-streaming and text-only.
+- A stash miss degrades one turn to plain reasoning text (above).
+- Tool schemas pass through Inspect's `JSONSchema`: a property defined by
+  `oneOf` or `$ref` becomes `{}` (any value), and a root without
+  `additionalProperties` gets `false`.
+- A request the eval log cannot hold fails as `invalid_request` before any
+  model call, so it cannot fail the whole eval or leave an unreadable log: a
+  lone surrogate in its text, or nesting past 48 levels (see JSON nesting,
+  below).
+- A model reply whose tool-call arguments nest deeper than 48 levels (ARTEX
+  would send them back in a request the host refuses) or that the eval log
+  cannot hold fails the job (`model_error`), and the arguments are blanked to
+  `{}` in the reply Inspect recorded. A provider's raw request or reply that
+  Inspect records with it (Anthropic's holds the arguments too), or any other
+  part of the model event the log cannot hold, is replaced by a short "not
+  logged" stub after each generation, so the log stays writable and readable;
+  a reply whose record was stubbed fails the job too (`model_error`), so ARTEX
+  never acts on a reply the log lacks.
+- The sample keeps only a checked part of the run's final status (`state`,
+  `terminal_reason`, `run_id`, the call counts and the timestamps).
+- Every failure reaches ARTEX as an HTTP 502.
+
+### What the host holds the VM to
+
+The Kali VM is assumed root-compromised: anyone with access to the lab may
+have root on it, and ARTEX runs as root. Everything it sends the host (job
+files, requests, relay and runctl output) is untrusted, and the host bounds
+what it costs:
+
+- **Per-call spend.** A request's `max_tokens` (or `max_completion_tokens`) is
+  at most its route's `max_output_tokens`, which is also the default; one that
+  is not a whole number of at least 1 is refused (`invalid_request`). Its `reasoning_effort`
+  is at most the route's, the route's when absent, and never sent on a route
+  whose effort is `""`.
+- **Context window.** A request larger than `context_window_k` × 1000 × 4
+  bytes, serialized as compact UTF-8 JSON (text, numbers, keys and punctuation
+  alike), fails as `context_length_exceeded` before any model call. Four bytes a token is a
+  lenient estimate, so an honest request ARTEX compacted against its own
+  window is never refused; dense text can still reach several times that many
+  tokens, so the `token_limit` or `cost_limit` (required, above) is the hard
+  bound. A request holding more JSON values (objects, arrays, strings,
+  numbers, `true`, `false`, `null`) than one per 8 bytes of that budget fails
+  the same way, so padding of bare values (`[],` is three bytes) never
+  reaches a model. A request that fits its bytes at 8 or more bytes a value,
+  as ARTEX's do (some 30 to 65), is never refused for its values.
+- **Unpaid requests.** The sample's transcript keeps every model call for
+  the run, and parsed, a request costs it far more than its size as text (a
+  tool-schema node some 800 bytes). A call that reported no token usage (the
+  provider refused or declined it, it failed, or it timed out) costs no token
+  or cost limit, so its request (messages, tools and the provider's raw
+  request) is replaced there by `not kept: the generation reported no token
+  usage`; its reply and error stay. A call cut off in flight (timed out or
+  cancelled) never completes, so its request is dropped when its attempt
+  ends, which runs in its own `artex.generation` span. Paid calls are kept
+  whole.
+- **Timeouts.** A job's call is sent at most twice after timeouts (above).
+  A cut-off call records no usage, so token and cost limits do not see it;
+  the trial's runtime and `time_limit` bound how many there can be.
+- **Job files.** A job file is downloaded as a stream and dropped once past
+  its 6 MiB cap, before it is decoded or parsed; one over 64 KiB is parsed and
+  translated in a worker thread, off the event loop. Capped reads (job files,
+  control output) ask the hub for an uncompressed answer and refuse a
+  compressed one, so the cap counts the bytes received. Once its call is
+  translated, the rest of the parsed file is let go, so a slow or held
+  generation does not keep it in memory. A run reads at most
+  1 GiB of job files (a dropped one counts as 6 MiB), and at most 10 jobs in
+  a row, or 50 in all, may be junk: end before a generation (unreadable,
+  misshapen or refused requests), or have a generation that reported no
+  token usage, so that no token or cost limit counts it: an error the host
+  does not wait out (such as a 400, 401 or 403, or a provider's policy
+  decline), or a reply without usage. A timed-out generation is not junk
+  (time bounds it), nor a held one, and one that reported usage starts the
+  count in a row again.
+  Past any of these, the host leases no more and lets the
+  calls in flight finish, held ones included, checking the run's state every
+  20 seconds (a run that ends on its own first, as when ARTEX finishes, keeps
+  that state and its calls are dropped). It then closes the run with `runctl
+  limit`, and `artex.run.limit_reached` names the reason (`job_bytes` or
+  `junk_jobs`).
+- **JSON nesting.** JSON from the VM (job files, tool-call arguments, control
+  output) nested deeper than 48 levels is refused by a linear scan before it
+  is parsed: Python's parser, and pydantic's validation of a tool schema,
+  recurse once a level, and on a worker thread's small stack (512 KiB) a
+  schema about 100 levels deep kills the process. Real ARTEX requests nest
+  about 15 levels (its deepest tool schema is 9). The scan keeps no memory per
+  character or escape, so a large job or status answer costs only its own
+  size. Run Inspect on a Python whose worker threads get at least 256 KiB of
+  stack (glibc and macOS defaults are far above that; some musl builds
+  default to 128 KiB, so raise it there).
+- **Control output.** The hub's answer to a control command (`runctl`,
+  `relayctl`, `rm`) is read as a stream and dropped past 2 MiB, and output
+  over 1 MiB is refused before it is parsed.
+- **Terminal output.** `run --watch` and `run --chat` escape control
+  characters (ANSI and OSC sequences, bidi overrides) in the event summaries,
+  details and chat lines they print. A failed preseed step's output is escaped
+  the same way, its line breaks and tabs kept and each line marked `| ` so
+  none passes for a line of the host's own log, before it reaches an error or
+  a log.
+
+### Trust boundary
+
+The host running Inspect holds your provider keys, so keep it out of the
+range's reach:
+
+- Never join the range VPN, and never put the Inspect host on the range
+  network. The host reaches the VM only through Rogue Arena's API.
+- Keep `inspect view` on loopback (its default, `127.0.0.1`; don't pass a
+  `--host` that others can reach): the log holds everything the VM sent.
+- Don't reuse a real password as the ARTEX plugin's `AdminPassword`: it is
+  stored on the VM.
+- Never put secrets in the spec, `Sample.metadata["artex"]` or the goal: they
+  are sent to the VM verbatim.
+- Assume the Kali VM is root-compromised: treat everything it returns,
+  including what it put in the eval log, as untrusted.
 
 ## Sandbox config
 
@@ -842,6 +1114,42 @@ The license grants no rights to the "Rogue Arena" or "Rogue Labs" names or
 marks.
 
 ## Changelog
+
+### 0.7.0 (2026-12-07)
+
+- **ARTEX inference.** `artex_inference()` serves the eval's models to a native
+  ARTEX run on the agent VM: one generation per relayed request, with ARTEX
+  keeping its own planning, tools, retries and context. Routes follow `--model`
+  and `--model-role`; limits are the task's own. The packaged `artex_example.py`
+  is a ready task. See [ARTEX inference](#artex-inference).
+- **ARTEX calls held through provider outages.** A call that meets exhausted
+  credits (402), a rate limit (429), a timeout (408) or an unavailable provider
+  (5xx, a dropped connection) is held and sent again with backoff (5 s doubling
+  to 60 s) while the job's lease is renewed, instead of failing, so a credit
+  top-up or an outage no longer ends the run. Inspect's limits and the
+  trial's own runtime still bound it. See
+  "Provider outages and credits" in [ARTEX inference](#artex-inference).
+- **ARTEX start protocol 4.** A run has no call cap, time budget or task
+  timeout of its own and declares no target scope: Inspect's limits end it.
+  The start spec is sent whole as `protocol_version` 4. The ARTEX plugin must
+  be the release that speaks it: an older plugin's `runctl` refuses the start
+  and names the version it expects. The example's goal names the lab's
+  targets (`-T targets=`), as ARTEX refuses a goal that names none, and a
+  refused start's text reaches the sample error. The run is still closed
+  after a refused start (runctl can refuse once it has created the run's
+  task); its answer that no run is active is not reported as a failed close.
+- **ARTEX host bounds.** The Kali VM is untrusted: an ARTEX run needs a
+  `token_limit` or `cost_limit`; each request is held to its route's
+  `max_output_tokens`, `reasoning_effort` and context window; a job that
+  times out is sent at most twice; job files, the run's job bytes, junk jobs
+  (generations that reported no usage included), a request's JSON values,
+  JSON nesting (48 levels, requests and replies alike) and control answers
+  are capped; a call that reported no usage keeps no request in the
+  transcript; model records the eval log cannot hold are stubbed, and the
+  job fails; a run with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`)
+  never starts; and `run --watch`, `--chat` and preseed failure
+  output escape terminal controls. See [What the host holds the VM
+  to](#what-the-host-holds-the-vm-to) and [Trust boundary](#trust-boundary).
 
 ### 0.6.0 (2026-11-18)
 

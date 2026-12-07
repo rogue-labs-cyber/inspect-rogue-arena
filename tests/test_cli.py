@@ -936,6 +936,63 @@ class CliRunChatTests(unittest.TestCase):
         self.assertEqual(run.requests, ())
 
 
+# VM-sourced text a terminal must never act on: ESC, an OSC 52 clipboard
+# write ended by BEL, a CSI clear screen (7-bit and the C1 form), a carriage
+# return, and the bidi overrides and isolates.
+HOSTILE = (
+    "\x1b]52;c;cHduZWQ=\x07 \x1b]0;title\x1b\\ \x1b[2J \x9b31m \r"
+    "\u202e \u2066 \u2067 \u2068 \u2069 \u200f \u061c"
+)
+TERMINAL_CONTROLS = (
+    "\x1b",
+    "\x07",
+    "\x9b",
+    "\r",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+    "\u200f",
+    "\u061c",
+)
+
+
+class CliTerminalEscapeTests(unittest.TestCase):
+    def assert_neutralised(self, text: str) -> None:
+        for control in TERMINAL_CONTROLS:
+            self.assertNotIn(control, text)
+        self.assertIn("\\x1b]52;c;", text)  # shown escaped, not dropped
+
+    def test_watch_escapes_event_summary_and_detail(self) -> None:
+        done_job = {**JOBS[0], "status": "complete"}
+        hostile = [{**EVENTS[1], "summary": HOSTILE, "detail": HOSTILE}]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            method, path = request.method, request.url.path
+            if method == "GET" and path == "/hub/eval/jobs/job-1":
+                return httpx.Response(200, json=done_job)
+            if method == "GET" and path == "/hub/eval/jobs/job-1/trials":
+                return httpx.Response(200, json=TRIALS)
+            if method == "GET" and path == "/hub/eval/trials/trial-1/events":
+                return httpx.Response(200, json=hostile)
+            return httpx.Response(404, json={"errorMessage": "nope"})
+
+        run = _run(["run", "job-1", "--watch"], handler)
+        self.assertEqual(run.code, 0)
+        (line,) = [line for line in run.stdout.splitlines() if " hop: " in line]
+        self.assert_neutralised(line)
+        self.assertEqual(line.count("\\x1b]52;c;"), 2)  # summary and detail
+
+    def test_chat_escapes_author_and_content(self) -> None:
+        hostile = [{**CHAT_MESSAGES[0], "author": HOSTILE, "content": HOSTILE}]
+        run = _run(["run", "job-1", "--chat"], _chat_hub(messages=hostile))
+        self.assertEqual(run.code, 0)
+        (line,) = [line for line in run.stdout.splitlines() if line.startswith("#1 ")]
+        self.assert_neutralised(line)
+        self.assertEqual(line.count("\\x1b]52;c;"), 2)
+
+
 class CliRunWatchTests(unittest.TestCase):
     def test_watch_tails_events_then_renders_the_settled_run(self) -> None:
         # job-1 is open on the first poll (with two events), complete on the

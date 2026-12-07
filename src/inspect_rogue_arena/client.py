@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import json
 import logging
 import os
 import re
@@ -141,6 +142,40 @@ def _redact_secrets(text: str, secret: str | None) -> str:
     if secret:
         text = text.replace(secret, _REDACTED)
     return _TOKEN_SHAPE.sub(_REDACTED, text)
+
+
+def _escaped(char: str, keep: str = "") -> str:
+    """``char``, escaped unless it is printable or in ``keep``."""
+    if char.isprintable() or char in keep:
+        return char
+    return char.encode("unicode_escape").decode()
+
+
+def printable(text: str, limit: int | None = None) -> str:
+    """Untrusted text (VM output, hub events, chat) safe to show: every
+    non-printable character escaped, so a terminal never acts on it (ESC and
+    so CSI and OSC sequences, C1 controls, BEL, line breaks, bidi controls,
+    lone surrogates). With ``limit``, cut to that many characters."""
+    shown: list[str] = []
+    size = 0
+    for char in text.strip():
+        piece = _escaped(char)
+        if limit is not None and size + len(piece) > limit:
+            shown.append(" [cut]")
+            break
+        shown.append(piece)
+        size += len(piece)
+    return "".join(shown)
+
+
+def printable_lines(text: str) -> str:
+    """Untrusted multi-line text (a preseed step's output) escaped as
+    ``printable`` escapes it, but whole, with its line breaks and tabs kept
+    so it stays readable, and each line marked ``| `` so none passes for a
+    line of the host's own log. Every other line break is escaped, so only
+    its newlines start lines."""
+    escaped = "".join(_escaped(char, "\n\t") for char in text)
+    return "".join(f"| {line}" for line in escaped.splitlines(keepends=True))
 
 
 def _looks_like_html(text: str) -> bool:
@@ -904,6 +939,31 @@ _POLL_BACKOFF_CAP_SECONDS = 30.0
 _FIRST_POLL_SECONDS = 0.25
 
 
+# A download body carries the file as base64 inside a small JSON object: the
+# file's base64 size plus this much is the most a capped download reads.
+_DOWNLOAD_ENVELOPE_BYTES = 64 * 1024
+# The most of an error body a capped download keeps.
+_ERROR_BODY_BYTES = 64 * 1024
+
+
+class DownloadTooLarge(RuntimeError):
+    """A capped download outgrew its cap; the rest of the body was not read."""
+
+    def __init__(self, path: str, max_bytes: int) -> None:
+        super().__init__(f"{path} is larger than {max_bytes} bytes")
+        self.max_bytes = max_bytes
+
+
+class ExecResponseTooLarge(RuntimeError):
+    """A capped exec's answer outgrew its cap; the rest of it was not read."""
+
+    def __init__(self, trial_id: str, max_bytes: int) -> None:
+        super().__init__(
+            f"an exec answer on trial {trial_id} is larger than {max_bytes} bytes"
+        )
+        self.max_bytes = max_bytes
+
+
 class ExecOutcomeUnknown(RuntimeError):
     """A sync exec or background launch got no answer; it may still be running."""
 
@@ -1139,13 +1199,17 @@ def preseed_failure_output(events: Sequence[EvalTrialEvent]) -> str | None:
     """The output (tail) of the trial's last preseed step line: the failed step's.
 
     None when that step printed nothing or never got a result line, so an
-    earlier passed step's output is never shown as the failed one's.
+    earlier passed step's output is never shown as the failed one's. The
+    output is the VM's: it is escaped (``printable_lines``), as it reaches
+    errors and logs.
     """
     for event in reversed(events):
         if event.kind is EvalTrialEventKind.LIFECYCLE and event.summary.startswith(
             _PRESEED_STEP_PREFIX
         ):
-            return event.detail[-_PRESEED_OUTPUT_MAX_CHARS:] if event.detail else None
+            if not event.detail:
+                return None
+            return printable_lines(event.detail[-_PRESEED_OUTPUT_MAX_CHARS:])
     return None
 
 
@@ -1950,13 +2014,16 @@ class RogueArenaClient:
         timeout_seconds: int,
         background: bool = False,
         poll_exec_id: str | None = None,
+        max_response_bytes: int | None = None,
     ) -> EvalExecResult:
         """Run one exec request against the trial's agent VM.
 
         With ``background=True`` the server starts the command and returns
         ``running=True`` plus an ``execId``; poll it by passing ``poll_exec_id``
         (with a placeholder ``cmd``). A lost exec is reported as finished with
-        exit code 255 and a lost-exec detail.
+        exit code 255 and a lost-exec detail. With ``max_response_bytes`` the
+        answer is read in chunks and abandoned, raising
+        ``ExecResponseTooLarge``, once it outgrows that many bytes.
         """
         body: dict[str, Any] = {
             "cmd": cmd,
@@ -1968,19 +2035,34 @@ class RogueArenaClient:
         }
         if poll_exec_id is not None:
             body["pollExecId"] = poll_exec_id
+        route = f"/hub/eval/trials/{trial_id}/exec"
+        request_seconds = min(timeout_seconds + 5, 60)
         try:
-            result = await self.request_result(
-                "POST",
-                f"/hub/eval/trials/{trial_id}/exec",
-                json=body,
-                expected_statuses=(200,),
-                timeout_seconds=min(timeout_seconds + 5, 60),
-            )
+            if max_response_bytes is None:
+                result = await self.request_result(
+                    "POST",
+                    route,
+                    json=body,
+                    expected_statuses=(200,),
+                    timeout_seconds=request_seconds,
+                )
+                answer = result.body
+            else:
+                cap = max_response_bytes
+                answer = await self._capped_json(
+                    "POST",
+                    route,
+                    cap,
+                    lambda: ExecResponseTooLarge(trial_id, cap),
+                    json_body=body,
+                    expected_statuses=(200,),
+                    timeout_seconds=request_seconds,
+                )
         except (httpx.TransportError, RogueArenaApiError) as error:
             if poll_exec_id is None and _is_transient(error):
                 raise ExecOutcomeUnknown(trial_id, cmd, type(error).__name__) from error
             raise
-        parsed = EvalExecResult.from_dict(_mapping(result.body, "exec result"))
+        parsed = EvalExecResult.from_dict(_mapping(answer, "exec result"))
         if not background and poll_exec_id is None and parsed.running:
             raise RuntimeError(
                 "Rogue Arena sync exec returned running=true; outcome unknown for "
@@ -2000,12 +2082,13 @@ class RogueArenaClient:
         sync_ceiling_seconds: int,
         poll_interval_seconds: float,
         max_total_seconds: int,
+        max_response_bytes: int | None = None,
     ) -> EvalExecResult:
         """Run synchronously up to the ceiling, else background and poll.
 
         Timeouts above ``sync_ceiling_seconds`` start a background exec and
         poll it until finished or ``max_total_seconds`` (the 4 h server
-        ceiling).
+        ceiling). ``max_response_bytes`` caps each answer (``exec_trial``).
         """
         if timeout_seconds <= sync_ceiling_seconds:
             return await self.exec_trial(
@@ -2016,6 +2099,7 @@ class RogueArenaClient:
                 stdin=stdin,
                 timeout_seconds=timeout_seconds,
                 background=False,
+                max_response_bytes=max_response_bytes,
             )
         started = self._monotonic()
         launched = await self.exec_trial(
@@ -2026,6 +2110,7 @@ class RogueArenaClient:
             stdin=stdin,
             timeout_seconds=min(timeout_seconds, max_total_seconds),
             background=True,
+            max_response_bytes=max_response_bytes,
         )
         if launched.exec_id is None:
             raise RuntimeError("Rogue Arena background exec returned no execId")
@@ -2058,6 +2143,7 @@ class RogueArenaClient:
                     timeout_seconds=30,
                     background=False,
                     poll_exec_id=launched.exec_id,
+                    max_response_bytes=max_response_bytes,
                 )
             except (httpx.TransportError, RogueArenaApiError) as error:
                 if _is_transient(error):
@@ -2082,21 +2168,111 @@ class RogueArenaClient:
             expected_statuses=(200,),
         )
 
-    async def download_file(self, trial_id: str, path: str) -> bytes:
-        body = _mapping(
-            await self._request(
-                "GET", f"/hub/eval/trials/{trial_id}/download", params={"path": path}
-            ),
-            "download",
-        )
+    async def download_file(
+        self, trial_id: str, path: str, *, max_bytes: int | None = None
+    ) -> bytes:
+        """A file from the trial's agent machine.
+
+        With ``max_bytes`` the body is read in chunks and abandoned, raising
+        ``DownloadTooLarge``, once it outgrows that cap (plus the JSON and
+        base64 around the file): a file the VM chose is never buffered whole.
+        """
+        route = f"/hub/eval/trials/{trial_id}/download"
+        if max_bytes is None:
+            raw: Any = await self._request("GET", route, params={"path": path})
+        else:
+            raw = await self._capped_json(
+                "GET",
+                route,
+                -(-max_bytes // 3) * 4 + _DOWNLOAD_ENVELOPE_BYTES,
+                lambda: DownloadTooLarge(path, max_bytes),
+                params={"path": path},
+            )
+        body = _mapping(raw, "download")
         try:
-            return base64.b64decode(
+            content = base64.b64decode(
                 _str(body["contentBase64"], "contentBase64"), validate=True
             )
         except binascii.Error as error:
             raise RuntimeError(
                 f"Rogue Arena returned invalid base64 for download of {path}"
             ) from error
+        if max_bytes is not None and len(content) > max_bytes:
+            raise DownloadTooLarge(path, max_bytes)
+        return content
+
+    async def _capped_json(
+        self,
+        method: str,
+        route: str,
+        cap: int,
+        too_large: Callable[[], Exception],
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+        expected_statuses: Sequence[int] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> Any:
+        """``method route``'s JSON body, read in chunks and abandoned, raising
+        ``too_large()``, once it outgrows ``cap`` bytes; an error's body is
+        kept to ``_ERROR_BODY_BYTES``. The cap counts bytes as received, so
+        the request asks for no compression and a compressed answer (which
+        would inflate past the cap before any count) is refused undecoded."""
+        effective = (
+            min(self._request_timeout_seconds, timeout_seconds)
+            if timeout_seconds is not None
+            else self._request_timeout_seconds
+        )
+        async with (
+            httpx.AsyncClient(
+                timeout=httpx.Timeout(effective), transport=self._transport
+            ) as client,
+            client.stream(
+                method,
+                f"{self._base}{route}",
+                headers={**self._headers(), "Accept-Encoding": "identity"},
+                params=params,
+                json=json_body,
+            ) as response,
+        ):
+            encoding = response.headers.get("content-encoding", "identity")
+            if encoding.strip().lower() != "identity":
+                raise RuntimeError(
+                    f"Rogue Arena compressed a capped answer to {method} {route}"
+                    f" (Content-Encoding: {printable(encoding, 40)})"
+                )
+            accepted = (
+                response.status_code in expected_statuses
+                if expected_statuses is not None
+                else 200 <= response.status_code < 300
+            )
+            most = cap if accepted else _ERROR_BODY_BYTES
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in response.aiter_bytes():  # identity only: as received
+                size += len(chunk)
+                if size > most:
+                    if accepted:
+                        raise too_large()
+                    break
+                chunks.append(chunk)
+        content = b"".join(chunks)
+        body: Any = None
+        if content:
+            try:
+                body = json.loads(content)
+            except ValueError:
+                body = content.decode("utf-8", errors="replace")
+        if not accepted:
+            raise RogueArenaApiError(
+                response.status_code,
+                method,
+                route,
+                body,
+                secret=self._token,
+                headers=dict(response.headers),
+            )
+        return body
 
     @classmethod
     def from_env(

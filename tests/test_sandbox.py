@@ -858,6 +858,33 @@ class RogueArenaSandboxTests(unittest.IsolatedAsyncioTestCase):
             await environment.read_file("/tmp/big", text=False)
         self.assertEqual(await environment.read_file("/tmp/big", text=False), b"12345")
 
+    async def test_read_file_takes_a_tighter_byte_cap(self) -> None:
+        # The ARTEX solver reads VM-written job files with its own small cap.
+        _, environment = await self._live_env()
+        await environment.write_file("/tmp/job", b"12345")
+        with self.assertRaises(OutputLimitExceededError):
+            await environment.read_file("/tmp/job", text=False, max_bytes=4)
+        got = await environment.read_file("/tmp/job", text=False, max_bytes=5)
+        self.assertEqual(got, b"12345")
+
+    async def test_exec_takes_a_byte_cap_on_its_answer(self) -> None:
+        # The ARTEX solver caps the answers to its control commands, whose
+        # output the VM chooses.
+        _, environment = await self._live_env()
+        answer = {
+            "running": False,
+            "execId": None,
+            "exitCode": 0,
+            "stdout": "x" * 10_000,
+            "stderr": "",
+            "timedOut": False,
+        }
+        self.hub.exec_responses = [(200, answer), (200, answer)]
+        with self.assertRaises(OutputLimitExceededError):
+            await environment.exec(["id"], max_response_bytes=5_000)
+        result = await environment.exec(["id"], max_response_bytes=20_000)
+        self.assertEqual(result.stdout, "x" * 10_000)
+
     # --- claim failures surface clearly ---------------------------------------
 
     async def test_claim_402_denial_propagates_from_sample_init(self) -> None:

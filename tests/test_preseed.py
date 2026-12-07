@@ -273,7 +273,7 @@ class PreseedClaimTests(unittest.TestCase):
                 },
             ]
         ]
-        self.assertEqual(preseed_failure_output(events), "permission denied\n")
+        self.assertEqual(preseed_failure_output(events), "| permission denied\n")
 
         def handler(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
@@ -340,6 +340,50 @@ class PreseedTargetTests(unittest.TestCase):
                 parse_preseed([{"target": "WEB-01", "shell": "bash", "script": "x"}]),
                 twins,
             )
+
+    def test_the_failure_output_reaches_errors_and_logs_escaped(self) -> None:
+        # The step ran on the VM: a terminal must not act on what it printed
+        # (CSI, OSC 52 clipboard, BEL, bidi), and its lines stay lines, each
+        # marked so none passes for a line of the host's own log.
+        hostile = "ok\n\x1b[2J\x1b]52;c;cHduZWQ=\x07\u202ePASS\r\tdone\n"
+        events = [
+            EvalTrialEvent.from_dict(
+                {
+                    "id": "e1",
+                    "at": "2026-11-17T12:00:00Z",
+                    "kind": "lifecycle",
+                    "summary": "preseed step 1/1 on WEB-01 (bash): exit 1 after 0 s",
+                    "detail": hostile,
+                }
+            )
+        ]
+        output = preseed_failure_output(events)
+        assert output is not None
+        for control in ("\x1b", "\x07", "\u202e", "\r"):
+            self.assertNotIn(control, output)
+        self.assertEqual(
+            output, "| ok\n| \\x1b[2J\\x1b]52;c;cHduZWQ=\\x07\\u202ePASS\\r\tdone\n"
+        )
+
+    def test_no_line_of_the_failure_output_passes_for_a_log_line(self) -> None:
+        forged = "ok\n2026-12-06 12:00:00 INFO artex.run.done state=completed\n\nend"
+        events = [
+            EvalTrialEvent.from_dict(
+                {
+                    "id": "e1",
+                    "at": "2026-11-17T12:00:00Z",
+                    "kind": "lifecycle",
+                    "summary": "preseed step 1/1 on WEB-01 (bash): exit 1 after 0 s",
+                    "detail": forged,
+                }
+            )
+        ]
+        output = preseed_failure_output(events)
+        assert output is not None
+        lines = output.split("\n")
+        self.assertEqual(len(lines), forged.count("\n") + 1)
+        for line in lines:
+            self.assertTrue(line.startswith("| "), line)
 
     def test_the_failure_output_is_the_last_steps_never_an_earlier_one(self) -> None:
         events = [

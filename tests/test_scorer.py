@@ -17,6 +17,7 @@ from inspect_ai.scorer import Score, Target
 from inspect_ai.solver import TaskState
 
 import inspect_rogue_arena
+from inspect_rogue_arena import artex as artex_module
 from inspect_rogue_arena import client as client_module
 from inspect_rogue_arena import config as config_module
 from inspect_rogue_arena import sandbox as sandbox_module
@@ -1077,6 +1078,8 @@ class PackageExportTests(unittest.TestCase):
         "post_finding": team_module,
         "read_scoreboard": team_module,
         "summarize_activity": team_module,
+        # ARTEX inference
+        "artex_inference": artex_module,
         # shared bash tool
         "sanitize_transcript_file_name": client_module,
         "transcript_sha256": client_module,

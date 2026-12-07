@@ -26,6 +26,7 @@ from inspect_ai.util import (
 )
 
 from inspect_rogue_arena.client import (
+    DownloadTooLarge,
     EvalActivityEntry,
     EvalCatalogEntry,
     EvalChatMessage,
@@ -33,6 +34,7 @@ from inspect_rogue_arena.client import (
     EvalTrial,
     EvalTrialOutcome,
     EvalTrialTerminalReason,
+    ExecResponseTooLarge,
     RogueArenaApiError,
     RogueArenaClient,
     TrialClosedBeforeReady,
@@ -802,6 +804,11 @@ class RogueArenaSandboxEnvironment(SandboxEnvironment):
 
     # --- guest operations ---------------------------------------------------
 
+    @property
+    def seconds_left(self) -> float:
+        """The trial's remaining wall clock (``max_runtime_seconds``)."""
+        return self._deadline - time.monotonic()
+
     def _require_live(self) -> float:
         if self._close_sent:
             raise SandboxUnavailableError(
@@ -852,8 +859,14 @@ class RogueArenaSandboxEnvironment(SandboxEnvironment):
         timeout: int | None = None,
         timeout_retry: bool = True,
         concurrency: bool = True,
+        *,
+        max_response_bytes: int | None = None,
     ) -> ExecResult[str]:
         """Run ``cmd`` on the trial's agent machine.
+
+        With ``max_response_bytes`` (not part of Inspect's interface), the
+        hub's answer is read as a stream and abandoned past that many bytes,
+        raising ``OutputLimitExceededError``: for output the VM chooses.
 
         Failure mapping (the asymmetry is deliberate):
 
@@ -882,19 +895,25 @@ class RogueArenaSandboxEnvironment(SandboxEnvironment):
             raise SandboxUnavailableError(
                 f"Rogue Arena trial {self.trial_id} is not running: {not_live}"
             )
-        result = await self._bounded(
-            lambda: self._client.run_command(
-                self.trial_id,
-                cmd=cmd,
-                cwd=cwd,
-                env=env or None,
-                stdin=stdin,
-                timeout_seconds=command_timeout,
-                sync_ceiling_seconds=config.sync_exec_ceiling_seconds,
-                poll_interval_seconds=config.poll_interval_seconds,
-                max_total_seconds=EVAL_MAX_EXEC_SECONDS,
+        try:
+            result = await self._bounded(
+                lambda: self._client.run_command(
+                    self.trial_id,
+                    cmd=cmd,
+                    cwd=cwd,
+                    env=env or None,
+                    stdin=stdin,
+                    timeout_seconds=command_timeout,
+                    sync_ceiling_seconds=config.sync_exec_ceiling_seconds,
+                    poll_interval_seconds=config.poll_interval_seconds,
+                    max_total_seconds=EVAL_MAX_EXEC_SECONDS,
+                    max_response_bytes=max_response_bytes,
+                )
             )
-        )
+        except ExecResponseTooLarge as error:
+            raise OutputLimitExceededError(
+                limit_str=f"{error.max_bytes} bytes", truncated_output=None
+            ) from error
         if result.lost:
             # The hub's own failure, not the command's output (Inspect's
             # SandboxUnavailableError contract): the command may or may not
@@ -922,18 +941,33 @@ class RogueArenaSandboxEnvironment(SandboxEnvironment):
         )
 
     @overload
-    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+    async def read_file(
+        self, file: str, text: Literal[True] = True, *, max_bytes: int | None = None
+    ) -> str: ...
 
     @overload
-    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+    async def read_file(
+        self, file: str, text: Literal[False], *, max_bytes: int | None = None
+    ) -> bytes: ...
 
-    async def read_file(self, file: str, text: bool = True) -> str | bytes:
-        raw = await self._bounded(
-            lambda: self._client.download_file(self.trial_id, _agent_path(file))
-        )
-        if len(raw) > SandboxEnvironmentLimits.MAX_READ_FILE_SIZE:
-            raise OutputLimitExceededError(
-                limit_str=SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR,
-                truncated_output=None,
+    async def read_file(
+        self, file: str, text: bool = True, *, max_bytes: int | None = None
+    ) -> str | bytes:
+        """The file's content. A file over Inspect's read limit, or over
+        ``max_bytes`` when that is tighter, raises ``OutputLimitExceededError``
+        without being read whole."""
+        limit = SandboxEnvironmentLimits.MAX_READ_FILE_SIZE
+        limit_str = SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR
+        if max_bytes is not None and max_bytes < limit:
+            limit, limit_str = max_bytes, f"{max_bytes} bytes"
+        try:
+            raw = await self._bounded(
+                lambda: self._client.download_file(
+                    self.trial_id, _agent_path(file), max_bytes=limit
+                )
             )
+        except DownloadTooLarge as error:
+            raise OutputLimitExceededError(
+                limit_str=limit_str, truncated_output=None
+            ) from error
         return raw.decode("utf-8") if text else raw

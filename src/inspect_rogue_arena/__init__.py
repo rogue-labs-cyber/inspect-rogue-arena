@@ -8,6 +8,7 @@ which registers the ``rogue-arena`` sandbox.
 
 from __future__ import annotations
 
+from inspect_rogue_arena.artex import artex_inference
 from inspect_rogue_arena.client import (
     EvalActivityEntry,
     EvalCatalogEntry,
@@ -131,6 +132,7 @@ __all__ = [
     "TrialNotScored",
     "TrialReadyTimeout",
     "TurnTaking",
+    "artex_inference",
     "build_team",
     "load_team_config",
     "member_bash",

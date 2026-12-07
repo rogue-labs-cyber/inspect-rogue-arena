@@ -77,6 +77,7 @@ from inspect_rogue_arena.client import (
     RogueArenaApiError,
     RogueArenaClient,
     checked_base_url,
+    printable,
     sanitize_transcript_file_name,
 )
 from inspect_rogue_arena.config import (
@@ -390,12 +391,16 @@ async def _cmd_runs(args: argparse.Namespace) -> str:
 
 
 def _format_chat_line(message: EvalChatMessage) -> str:
-    return f"#{message.seq} [{message.at}] {message.author}: {message.content}"
+    author, content = printable(message.author), printable(message.content)
+    return f"#{message.seq} [{printable(message.at)}] {author}: {content}"
 
 
 def _format_event_line(trial_id: str, event: EvalTrialEvent) -> str:
-    detail = f": {event.detail}" if event.detail else ""
-    return f"  [{event.at}] {trial_id} {event.kind.value}: {event.summary}{detail}"
+    """One event line; the summary and detail (the tail of VM output) are
+    escaped, so the terminal never acts on them."""
+    detail = f": {printable(event.detail)}" if event.detail else ""
+    summary = printable(event.summary)
+    return f"  [{printable(event.at)}] {trial_id} {event.kind.value}: {summary}{detail}"
 
 
 async def _job_for_id(client: RogueArenaClient, run_id: str) -> EvalJob:

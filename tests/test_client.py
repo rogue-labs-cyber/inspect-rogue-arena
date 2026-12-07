@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
 import json
 import os
 import unittest
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import patch
 
 import httpx
 
 from inspect_rogue_arena.client import (
+    DownloadTooLarge,
     EvalActivityEntry,
     EvalChatMessage,
     EvalClaimDenied,
@@ -27,6 +31,7 @@ from inspect_rogue_arena.client import (
     EvalTrialStatus,
     EvalTrialTerminalReason,
     ExecOutcomeUnknown,
+    ExecResponseTooLarge,
     HttpResult,
     RogueArenaApiError,
     RogueArenaClient,
@@ -2593,6 +2598,130 @@ class RogueArenaExecTests(unittest.IsolatedAsyncioTestCase):
 
         await _exec_client(handler).upload_file("trial-1", "/tmp/b", b"\xff\xfe\x00")
         self.assertEqual(bodies[0], {"path": "/tmp/b", "contentBase64": "//4A"})
+
+    async def test_a_capped_download_stops_reading_at_its_cap(self) -> None:
+        # The VM picks the file, so its size is untrusted: the body is read in
+        # chunks and abandoned once it outgrows the cap, never buffered whole.
+        payload = b"\x00" * 300_000
+        body = json.dumps(
+            {"path": "/x", "contentBase64": base64.b64encode(payload).decode()}
+        ).encode()
+        chunk = 16_384
+        sent: list[int] = []
+
+        async def stream() -> AsyncIterator[bytes]:
+            for start in range(0, len(body), chunk):
+                sent.append(start)
+                yield body[start : start + chunk]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=stream())
+
+        client = _exec_client(handler)
+        with self.assertRaises(DownloadTooLarge):
+            await client.download_file("trial-1", "/x", max_bytes=1000)
+        self.assertLess(len(sent) * chunk, len(body) // 4)
+        for cap, fits in ((len(payload), True), (len(payload) - 1, False)):
+            with self.subTest(cap=cap):
+                if fits:
+                    got = await client.download_file("trial-1", "/x", max_bytes=cap)
+                    self.assertEqual(got, payload)
+                    continue
+                with self.assertRaises(DownloadTooLarge):
+                    await client.download_file("trial-1", "/x", max_bytes=cap)
+
+    async def test_a_capped_read_asks_for_no_compression_and_refuses_it(self) -> None:
+        # The cap counts bytes received: a compressed answer would be inflated
+        # past it before the count (zeros compress ~1000:1), so the request
+        # asks for none and a compressed answer is refused undecoded.
+        payload = b"\x00" * 3_000_000
+        body = json.dumps(
+            {"path": "/x", "contentBase64": base64.b64encode(payload).decode()}
+        ).encode()
+        packed = gzip.compress(body)
+        encodings: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            encodings.append(request.headers.get("accept-encoding"))
+            return httpx.Response(
+                200, content=packed, headers={"Content-Encoding": "gzip"}
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "compressed"):
+            await _exec_client(handler).download_file("trial-1", "/x", max_bytes=1000)
+        self.assertEqual(encodings, ["identity"])
+
+    async def test_a_capped_download_keeps_the_hub_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(409, json={"errorMessage": "trial closed"})
+
+        with self.assertRaises(RogueArenaApiError) as raised:
+            await _exec_client(handler).download_file("trial-1", "/x", max_bytes=10)
+        self.assertEqual(raised.exception.status_code, 409)
+
+    async def test_a_capped_exec_answer_stops_reading_at_its_cap(self) -> None:
+        # The VM picks a command's output, so its answer is read in chunks
+        # and abandoned once it outgrows the cap, never buffered whole.
+        answer = json.dumps(
+            {
+                "running": False,
+                "execId": None,
+                "exitCode": 0,
+                "stdout": "x" * 300_000,
+                "stderr": "",
+                "timedOut": False,
+            }
+        ).encode()
+        chunk = 16_384
+        sent: list[int] = []
+
+        async def stream() -> AsyncIterator[bytes]:
+            for start in range(0, len(answer), chunk):
+                sent.append(start)
+                yield answer[start : start + chunk]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=stream())
+
+        client = _exec_client(handler)
+
+        async def run(cap: int, timeout: int = 10) -> str:
+            result = await client.run_command(
+                "trial-1",
+                cmd=["id"],
+                cwd=None,
+                env=None,
+                stdin=None,
+                timeout_seconds=timeout,
+                sync_ceiling_seconds=50,
+                poll_interval_seconds=1,
+                max_total_seconds=3600,
+                max_response_bytes=cap,
+            )
+            return result.stdout
+
+        with self.assertRaises(ExecResponseTooLarge):
+            await run(1000)
+        self.assertLess(len(sent) * chunk, len(answer) // 4)
+        self.assertEqual(await run(len(answer)), "x" * 300_000)
+        with self.assertRaises(ExecResponseTooLarge):
+            await run(len(answer) - 1)
+
+    async def test_a_capped_exec_keeps_the_hub_error(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(409, json={"errorMessage": "trial closed"})
+
+        with self.assertRaises(RogueArenaApiError) as raised:
+            await _exec_client(handler).exec_trial(
+                "trial-1",
+                cmd=["id"],
+                cwd=None,
+                env=None,
+                stdin=None,
+                timeout_seconds=10,
+                max_response_bytes=10,
+            )
+        self.assertEqual(raised.exception.status_code, 409)
 
     async def test_download_bad_base64_raises_clear_error(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

@@ -25,6 +25,23 @@ PROMPT_ENV = "ROGUE_ARENA_PROMPT"
 KEEP_RANGE_ENV = "ROGUE_ARENA_KEEP_RANGE"
 
 
+# Inspect's switch for bounded transcripts, which evict events from memory
+# and log the copy written out when each event completed.
+BOUNDED_TRANSCRIPTS_ENV = "INSPECT_TRANSCRIPT_BOUNDED"
+
+
+def bounded_transcripts() -> bool:
+    """Whether Inspect keeps bounded transcripts: ``BOUNDED_TRANSCRIPTS_ENV``
+    set to anything but 0, false, no or off, as Inspect reads it."""
+    value = os.environ.get(BOUNDED_TRANSCRIPTS_ENV)
+    return value is not None and value.strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
 def task_prompt(default: str) -> str:
     """The model's task prompt: the one ``launch --prompt-level`` chose, else ``default``."""
     return os.environ.get(PROMPT_ENV, "").strip() or default
