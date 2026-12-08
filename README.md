@@ -455,7 +455,7 @@ target against the eval's machines before it creates anything: a target the
 eval doesn't list (a base machine, a hidden one, or a typo) or the wrong shell
 for the machine's operating system fails the run before any range is built.
 Rogue Arena checks the same again when each trial is claimed. Every trial of a
-run carries the same preseed. Limits: at most 20 steps, and all scripts
+run carries the same preseed. Limits: at most 100 steps, and all scripts
 together at most 1,000,000 characters. See
 [What the client sends](#what-the-client-sends-to-rogue-arena) for what a
 preseed sends.
@@ -1114,6 +1114,12 @@ The license grants no rights to the "Rogue Arena" or "Rogue Labs" names or
 marks.
 
 ## Changelog
+
+### 0.7.1 (2026-12-08)
+
+- **A preseed may have up to 100 steps** (was 20), so a step can run on every
+  machine of a large eval. Needs a hub that accepts 100; an older hub refuses a
+  preseed over 20 steps before any range is built.
 
 ### 0.7.0 (2026-12-07)
 

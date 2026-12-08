@@ -15,7 +15,7 @@ unscored (``preseed_failed``) with the step's output on the trial's log.
         script: |
           echo "seeded" > /opt/notes.txt
 
-The limits mirror the hub's (it checks them again): at most 20 steps, each
+The limits mirror the hub's (it checks them again): at most 100 steps, each
 timeout 1 to 3600 seconds, and all scripts together at most 1,000,000
 characters.
 """
@@ -33,7 +33,7 @@ from typing import Any, Protocol
 PRESEED_ENV = "ROGUE_ARENA_PRESEED"
 
 # Mirror Rogue Arena's limits (it checks them again).
-PRESEED_MAX_STEPS = 20
+PRESEED_MAX_STEPS = 100
 PRESEED_SCRIPT_MAX_CHARS = 1_000_000
 PRESEED_DEFAULT_TIMEOUT_SECONDS = 600
 PRESEED_MAX_TIMEOUT_SECONDS = 3_600
